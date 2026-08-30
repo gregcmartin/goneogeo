@@ -1,0 +1,9 @@
+/goneo
+/goneo.exe
+/dist/
+# Reference sources and the CPU conformance data; fetch with
+# tools/fetch-testdata.sh. Around 1.6GB.
+/ref/
+# ROM zips do not belong in the repository.
+*.zip
+.DS_Store
