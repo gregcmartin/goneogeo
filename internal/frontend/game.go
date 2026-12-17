@@ -4,7 +4,6 @@ package frontend
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -15,10 +14,8 @@ import (
 
 	"github.com/gregcmartin/goneogeo/internal/appdata"
 	"github.com/gregcmartin/goneogeo/internal/neogeo"
+	"github.com/gregcmartin/goneogeo/internal/session"
 )
-
-// audioSampleRate is the playback rate; the chip's native rate is resampled.
-const audioSampleRate = 48000
 
 // Options configures a session.
 type Options struct {
@@ -38,15 +35,12 @@ type Game struct {
 	browser             *stateBrowser
 	waitForEnterRelease bool
 	undo                *neogeo.State
-	resumePath          string
-	resumeCheck         time.Time
-	writing             chan error
-	changed             bool // machine advanced since the last automatic checkpoint
+	saves               *session.Saves
 	step                bool
 
 	audioCtx    *audio.Context
 	player      *audio.Player
-	source      *audioSource
+	source      *session.AudioSource
 	audioFailed error
 
 	padIDs []ebiten.GamepadID
@@ -62,9 +56,6 @@ type Game struct {
 	osdExpiry time.Time
 
 	dirty bool // config changed and should be written on exit
-
-	nvramHash  uint64
-	nvramCheck time.Time
 }
 
 // NewGame wraps a built system in a window.
@@ -86,8 +77,8 @@ func NewGame(sys *neogeo.System, opt Options) (*Game, []string) {
 	}
 	g.display.shader = shader
 	if sys.YM != nil {
-		g.audioCtx = audio.NewContext(audioSampleRate)
-		g.source = newAudioSource(sys.YM.SampleRate(), audioSampleRate)
+		g.audioCtx = audio.NewContext(session.AudioRate)
+		g.source = session.NewAudioSource(sys.YM.SampleRate(), session.AudioRate)
 		g.source.SetVolume(cfg.Volume, cfg.Muted)
 		p, err := g.audioCtx.NewPlayer(g.source)
 		if err != nil {
@@ -98,12 +89,19 @@ func NewGame(sys *neogeo.System, opt Options) (*Game, []string) {
 			p.Play()
 		}
 	}
-	if err := LoadNVRAM(sys, opt.Game); err != nil {
+	g.saves, err = session.NewSaves(sys, opt.Game)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "goneo: could not read cartridge memory:", err)
 	}
-	g.nvramHash = fnv1a(sys.SRAM[:])
-	g.nvramCheck = time.Now()
-	g.startResume()
+	if cfg.Resume {
+		if resumed, err := g.saves.Resume(); err != nil {
+			fmt.Fprintln(os.Stderr, "goneo: automatic resume disabled:", err)
+			g.note("resume failed - checkpoint preserved")
+		} else if resumed {
+			g.flushAudio()
+			g.note("resumed   F3 reset   F10 saves")
+		}
+	}
 	return g, problems
 }
 
@@ -115,11 +113,9 @@ func (g *Game) note(format string, args ...any) {
 
 // Update advances emulation only when the player is in control.
 func (g *Game) Update() error {
-	now := time.Now()
-	g.checkpoint(now)
-	if now.Sub(g.nvramCheck) > 10*time.Second {
-		g.nvramCheck = now
-		g.syncNVRAM()
+	if err := g.saves.Tick(time.Now()); err != nil {
+		g.note("autosave failed")
+		fmt.Fprintln(os.Stderr, "goneo: autosave:", err)
 	}
 	if g.browser != nil {
 		g.updateBrowser()
@@ -155,12 +151,12 @@ func (g *Game) advance(fast bool) {
 	}
 	g.sys.RunFrame()
 	g.frames++
-	g.changed = true
+	g.saves.Changed()
 	g.display.cached = nil
 	if fast || g.paused {
 		g.flushAudio()
 	} else if g.source != nil {
-		g.source.enqueue(g.sys.YM)
+		g.source.Enqueue(g.sys.YM)
 	}
 }
 
@@ -169,7 +165,7 @@ func (g *Game) flushAudio() {
 		g.sys.YM.DiscardSamples()
 	}
 	if g.source != nil {
-		g.source.reset()
+		g.source.Reset()
 	}
 }
 
@@ -188,7 +184,7 @@ func (g *Game) handleHotkeys() {
 	case inpututil.IsKeyJustPressed(ebiten.KeyF3):
 		g.sys.Reset()
 		g.flushAudio()
-		g.changed = true
+		g.saves.Changed()
 		g.note("reset")
 	case inpututil.IsKeyJustPressed(ebiten.KeyF5):
 		g.saveState()
@@ -249,69 +245,6 @@ func (g *Game) applyVolume() {
 	g.dirty = true
 }
 
-// --- cartridge memory -----------------------------------------------------
-
-// LoadNVRAM restores the MVS backup RAM a previous session left behind. A
-// missing file is a normal first run. Report truncated files to the user.
-func LoadNVRAM(sys *neogeo.System, game string) error {
-	path, err := appdata.NVRAMPath(game)
-	if err != nil {
-		return err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if len(b) != len(sys.SRAM) {
-		return fmt.Errorf("%s is %d bytes, expected %d", path, len(b), len(sys.SRAM))
-	}
-	copy(sys.SRAM[:], b)
-	return nil
-}
-
-// SaveNVRAM writes the backup RAM out so high scores and soft-DIP settings
-// survive. Only write blank memory if replacing a previous save.
-func SaveNVRAM(sys *neogeo.System, game string) error {
-	path, err := appdata.NVRAMPath(game)
-	if err != nil {
-		return err
-	}
-	if sys.SRAM == [0x10000]byte{} {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			return nil
-		}
-	}
-	return appdata.AtomicWrite(path, func(w io.Writer) error {
-		_, err := w.Write(sys.SRAM[:])
-		return err
-	})
-}
-
-func (g *Game) syncNVRAM() {
-	h := fnv1a(g.sys.SRAM[:])
-	if h == g.nvramHash {
-		return
-	}
-	if err := SaveNVRAM(g.sys, g.opt.Game); err != nil {
-		fmt.Fprintln(os.Stderr, "goneo: could not save cartridge memory:", err)
-		return // retry on the next check
-	}
-	g.nvramHash = h
-}
-
-// fnv1a is a cheap 64-bit hash, used only to notice SRAM changes.
-func fnv1a(b []byte) uint64 {
-	h := uint64(14695981039346656037)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
-}
-
 // Draw blits the emulated frame or the state browser.
 func (g *Game) Draw(dst *ebiten.Image) {
 	if g.browser != nil {
@@ -368,10 +301,9 @@ func (g *Game) Shutdown() {
 	if g.player != nil {
 		g.player.Close()
 	}
-	if err := g.finishResume(); err != nil {
-		fmt.Fprintln(os.Stderr, "goneo: could not save resume state:", err)
+	if err := g.saves.Flush(); err != nil {
+		fmt.Fprintln(os.Stderr, "goneo: could not save progress:", err)
 	}
-	g.syncNVRAM()
 	if g.dirty {
 		if err := g.saveSettings(); err != nil {
 			fmt.Fprintln(os.Stderr, "goneo: could not save settings:", err)

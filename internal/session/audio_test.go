@@ -1,4 +1,4 @@
-package frontend
+package session
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 )
 
 func TestStereoInterpolationAndPartialReads(t *testing.T) {
-	a := newAudioSource(55555, audioSampleRate)
+	a := NewAudioSource(55555, AudioRate)
 	a.samples = append(a.samples, -32768, 32767, 32767, -32768)
 	a.pos = 49152 // 3/4 of a frame, exceeding int32 during multiplication
 	out := make([]byte, 8)
@@ -28,7 +28,7 @@ func TestStereoInterpolationAndPartialReads(t *testing.T) {
 
 func TestAudioDeliveryDuringRestore(t *testing.T) {
 	c := ym2610.New(8000000, 4000000)
-	a := newAudioSource(c.SampleRate(), audioSampleRate)
+	a := NewAudioSource(c.SampleRate(), AudioRate)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -39,17 +39,17 @@ func TestAudioDeliveryDuringRestore(t *testing.T) {
 	}()
 	for i := 0; i < 60; i++ {
 		c.Run(67584)
-		a.enqueue(c)
+		a.Enqueue(c)
 		if i%5 == 0 {
 			c.Restore(c.Snapshot())
-			a.reset()
+			a.Reset()
 		}
 	}
 	<-done
 	if c.Available() != 0 {
 		t.Fatal("chip ring not drained")
 	}
-	a.reset()
+	a.Reset()
 	buf := bytes.Repeat([]byte{255}, 128)
 	a.Read(buf)
 	if !bytes.Equal(buf, make([]byte, len(buf))) {

@@ -28,4 +28,8 @@ The optional CPU conformance tests use [SingleStepTests/680x0](https://github.co
 
 ## ROMs and trademarks
 
-goneo contains no game ROMs and no original SNK or Universe BIOS. Neo Geo is a trademark of SNK Corporation. This project is independent and is not affiliated with or endorsed by SNK, MAME, or the projects listed above.
+The source tree and standalone emulator contain no game ROMs and no original SNK or Universe BIOS. The separate Baja Tour APK includes [the homebrew cartridge](https://github.com/gregcmartin/neobaja) and its [Forge68 MIT notice](https://github.com/gregcmartin/neobaja/blob/main/roms/Forge68-LICENSE.txt). The filename `neodrift.zip` identifies the cartridge layout.
+
+Android packages include the Go runtime license and project notices under `assets/licenses/`.
+
+Neo Geo is a trademark of SNK Corporation. This project is independent and is not affiliated with or endorsed by SNK, MAME, or the projects listed above.

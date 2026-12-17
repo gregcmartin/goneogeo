@@ -3,6 +3,8 @@
 # make            build for the host
 # Every build includes the freely redistributable NeoOpenBIOS image.
 # make release    build macOS (arm64 + amd64) and Windows (amd64 + arm64)
+# make android    build the ARMv7 + ARM64 Android TV APK
+# make android-baja  include the Baja Tour homebrew from ../neobaja
 # make test       run the normal test suite
 # make verify     confirm a clean open-source release build
 
@@ -31,6 +33,13 @@ release: verify
 macos-universal: release
 	lipo -create -output $(DIST)/goneo-macos $(DIST)/goneo-macos-arm64 $(DIST)/goneo-macos-amd64
 	@lipo -info $(DIST)/goneo-macos
+
+.PHONY: android android-baja
+android:
+	./android/build.sh plain
+
+android-baja:
+	./android/build.sh baja
 
 .PHONY: test
 test:

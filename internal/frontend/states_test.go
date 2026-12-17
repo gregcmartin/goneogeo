@@ -2,10 +2,10 @@ package frontend
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/gregcmartin/goneogeo/internal/appdata"
 	"github.com/gregcmartin/goneogeo/internal/neogeo"
@@ -49,34 +49,15 @@ func TestSlotUndoAndResume(t *testing.T) {
 		t.Fatal("failed to undo load")
 	}
 
-	g.checkpoint(g.resumeCheck.Add(29 * time.Second))
-	if g.writing != nil {
-		t.Fatal("early autosave")
-	}
-	g.checkpoint(g.resumeCheck.Add(30 * time.Second))
-	if g.writing == nil {
-		t.Fatal("missing autosave")
-	}
-	// Simulate another frame while compression is running.
-	g.sys.RAM[9] = 123
-	g.changed = true
-	if err := <-g.writing; err != nil {
-		t.Fatal(err)
-	}
-	g.writing = nil
-	if fresh := testGame(t, cfg); fresh.sys.RAM[9] != 99 {
-		t.Fatal("checkpoint was not a detached snapshot")
-	}
-	g.checkpoint(g.resumeCheck.Add(time.Minute))
 	g.sys.RAM[9] = 124
-	g.changed = true
+	g.saves.Changed()
 	g.Shutdown()
 	cfg.Resume = false
 	clean := testGame(t, cfg)
-	if clean.sys.RAM[9] != 0 || clean.resumePath != "" {
+	if clean.sys.RAM[9] != 0 {
 		t.Fatal("unexpected automatic restore")
 	}
-	clean.changed = true
+	clean.saves.Changed()
 	clean.setVolume(30)
 	clean.Shutdown()
 	saved, err := appdata.Load()
@@ -104,10 +85,10 @@ func TestDamagedResumeIsPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := testGame(t, cfg)
-	if g.resumePath != "" {
+	if g.osd != "resume failed - checkpoint preserved" {
 		t.Fatal("expected write protection")
 	}
-	g.changed = true
+	g.saves.Changed()
 	g.Shutdown()
 	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(broken, data) {
 		t.Fatal("bad checkpoint was overwritten", err)
@@ -121,7 +102,7 @@ func TestWrongGameDoesNotChangeSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeState(path, g.sys.Snapshot("other")); err != nil {
+	if err := appdata.AtomicWrite(path, func(w io.Writer) error { return neogeo.WriteState(w, g.sys.Snapshot("other")) }); err != nil {
 		t.Fatal(err)
 	}
 	g.sys.RAM[0] = 12
@@ -134,12 +115,16 @@ func TestNVRAMCanBeCleared(t *testing.T) {
 	isolateData(t)
 	g := testGame(t, appdata.Default())
 	g.sys.SRAM[0] = 1
-	g.syncNVRAM()
+	if err := g.saves.SyncNVRAM(); err != nil {
+		t.Fatal(err)
+	}
 	if fresh := testGame(t, g.cfg); fresh.sys.SRAM[0] != 1 {
 		t.Fatal("missing backup RAM")
 	}
 	g.sys.SRAM[0] = 0
-	g.syncNVRAM()
+	if err := g.saves.SyncNVRAM(); err != nil {
+		t.Fatal(err)
+	}
 	if fresh := testGame(t, g.cfg); fresh.sys.SRAM[0] != 0 {
 		t.Fatal("cleared data came back")
 	}

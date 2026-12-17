@@ -4,11 +4,11 @@
 
 ![The same arcade stick rendered by goneo at native resolution, Scale2x and Scale4x, enlarged to equal size](docs/scaling.png)
 
-[Play](#play) · [Controls](#controls) · [Picture](#picture) · [Save and resume](#save-and-resume) · [Settings](#settings-and-files) · [Compatibility](#compatibility) · [Development](#development)
+[Play](#play) · [Android TV](#android-tv) · [Controls](#controls) · [Picture](#picture) · [Save and resume](#save-and-resume) · [Settings](#settings-and-files) · [Compatibility](#compatibility) · [Development](#development)
 
 ## Play
 
-Build with [Go 1.25 or newer](https://go.dev/dl/). On macOS, install the Xcode Command Line Tools for the desktop frontend.
+For desktop play, build with [Go 1.25 or newer](https://go.dev/dl/). On macOS, install the Xcode Command Line Tools for the desktop frontend.
 
 ```sh
 git clone https://github.com/gregcmartin/goneogeo.git
@@ -24,6 +24,17 @@ On Windows, use `go build -o goneo.exe ./cmd/goneo` and run `.\goneo.exe C:\roms
 3. For arcade games, press **5** to insert a coin and **1** or **Enter** to start.
 
 If the current folder has a single recognized cartridge, you can run `./goneo` without a path. To check a set before playing, run `./goneo -info /path/to/game.zip`.
+
+## Android TV
+
+Download one signed APK for **ARMv7 and ARM64**. Both builds support TV remotes, two controllers, stereo sound and save states.
+
+| Download | What opens |
+| --- | --- |
+| [goneo for Android](https://github.com/gregcmartin/goneogeo/releases/download/android-v1.0.0/goneo-android.apk) | Cartridge library for your own ZIPs |
+| [goneo with Baja Tour](https://github.com/gregcmartin/goneogeo/releases/download/android-v1.0.0/goneo-baja-tour.apk) | The [Baja Tour homebrew](https://github.com/gregcmartin/neobaja), ready to race |
+
+Press **Back** for saves, controls and the cartridge library. The two builds share an app ID. See the [TV guide](android/README.md) for installation, Fire OS compatibility, remote controls and build instructions.
 
 ## Controls
 
@@ -94,7 +105,7 @@ Run `./goneo -list` to inspect the cartridge database. **237 of 280** definition
 
 - **Cartridges.** The loader uses CRC32 to identify ROMs even when files have been renamed. NEO-PVC and KOF2002-family program scrambling are missing. Fatal Fury 2, Metal Slug X and V-Liner have incomplete protection support. Memory cards and bootleg sets are outside the current scope.
 - **BIOS.** The built-in BIOS works on its own. To use your own firmware, run `./goneo -bios /path/to/neogeo.zip -region us /path/to/game.zip`. The loader searches the explicit BIOS archive, a neighboring `neogeo.zip`, and the game ZIP before using embedded firmware. It generates a fallback font and sprite shrink table when needed.
-- **Platforms.** The build targets macOS and Windows on Arm64 and x86-64. The headless core cross-compiles for Linux Arm64. The [Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) offers OpenGL ES 2.0, below [Ebitengine’s graphics requirements](https://ebitengine.org/en/documents/2.6.html). The current desktop frontend does not support hardware acceleration on that board.
+- **Platforms.** Desktop builds target macOS and Windows on Arm64 and x86-64. The [Android TV app](android) supports ARMv7 and ARM64 starting at API 23. The headless core cross-compiles for Linux Arm64. The [Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) offers OpenGL ES 2.0, below [Ebitengine’s graphics requirements](https://ebitengine.org/en/documents/2.6.html). The current desktop frontend does not support hardware acceleration on that board.
 
 ## Development
 
@@ -105,6 +116,8 @@ make                  # Build for the host
 make verify           # Check BIOS assets, run tests and build
 make release          # Build both architectures for macOS and Windows on a Mac
 make macos-universal  # Also combine the Mac binaries with lipo
+make android          # Build the standalone ARM Android TV APK
+make android-baja     # Package Baja Tour from a sibling neobaja checkout
 ```
 
 ### Sprite benchmark
@@ -132,4 +145,4 @@ The optional CPU conformance suites use external test data. Fetch it with [tools
 
 goneo is [MIT licensed](LICENSE). NeoOpenBIOS is distributed under the [ISC license](internal/biosdata/assets/neopenbios.LICENSE). See the [firmware source and checksum](internal/biosdata/assets/README.md) and [third-party notices](NOTICE.md).
 
-No game ROMs or proprietary BIOS images are included. Use only games and firmware you have the right to use. Neo Geo is a trademark of SNK Corporation. This project is independent of SNK.
+The source tree and standalone emulator contain no game ROMs or proprietary BIOS images. The optional Baja Tour APK includes that homebrew and its SDK notice. Use only games and firmware you have the right to use. Neo Geo is a trademark of SNK Corporation. This project is independent of SNK.

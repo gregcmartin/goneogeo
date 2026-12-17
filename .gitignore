@@ -13,3 +13,13 @@
 *.nv
 *.pprof
 *.test
+
+# Android packages and signing material
+*.apk
+*.aab
+*.idsig
+*.keystore
+*.jks
+*.p12
+*.pass
+/android/local.properties

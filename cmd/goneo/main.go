@@ -10,11 +10,11 @@ import (
 	"strings"
 
 	"github.com/gregcmartin/goneogeo/internal/appdata"
-	"github.com/gregcmartin/goneogeo/internal/biosdata"
 	"github.com/gregcmartin/goneogeo/internal/crypt"
 	"github.com/gregcmartin/goneogeo/internal/frontend"
 	"github.com/gregcmartin/goneogeo/internal/neogeo"
 	"github.com/gregcmartin/goneogeo/internal/romset"
+	"github.com/gregcmartin/goneogeo/internal/session"
 )
 
 // version is stamped by the build.
@@ -184,32 +184,11 @@ func run(path string, cfg appdata.Config, infoOnly bool) error {
 		fmt.Fprintf(os.Stderr, "goneo: warning: "+format+"\n", args...)
 	}
 
-	set, err := romset.Open(path)
+	set, bios, generated, err := session.Open(path, cfg.BIOSPath, cfg.Region)
 	if err != nil {
 		return err
 	}
 	g := set.Game
-
-	embedded := make([]romset.MemFile, 0, 8)
-	for _, f := range biosdata.Files() {
-		embedded = append(embedded, romset.MemFile{Name: f.Name, Data: f.Data, CRC: f.CRC})
-	}
-
-	bios, err := romset.LoadBIOS(path, cfg.BIOSPath, cfg.Region, embedded)
-	if err != nil && len(bios.Main) == 0 {
-		return fmt.Errorf("no BIOS found: %w", err)
-	}
-
-	// Fill in the two data-only ROMs if the set did not provide them.
-	generated := []string{}
-	if len(bios.Zoom) == 0 {
-		bios.Zoom = neogeo.GenerateZoomTable()
-		generated = append(generated, "shrink table")
-	}
-	if len(bios.SFix) == 0 {
-		bios.SFix = neogeo.GenerateFixFont()
-		generated = append(generated, "BIOS font")
-	}
 
 	fmt.Printf("goneo %s\n", version)
 	fmt.Printf("  cartridge : %s (%s, %s)\n", g.Desc, g.Maker, g.Year)

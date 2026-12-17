@@ -37,7 +37,7 @@ func (g *Game) preview(slot int) slotPreview {
 	if err != nil {
 		return slotPreview{caption: "Unreadable", occupied: true}
 	}
-	st, err := g.readState(path)
+	st, err := g.saves.Read(path)
 	if err != nil {
 		return slotPreview{caption: "Incompatible", occupied: true}
 	}

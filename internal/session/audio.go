@@ -1,4 +1,4 @@
-package frontend
+package session
 
 import (
 	"encoding/binary"
@@ -7,9 +7,11 @@ import (
 	"github.com/gregcmartin/goneogeo/internal/ym2610"
 )
 
+const AudioRate = 48000
+
 // Only the emulation thread touches the chip (including its sample ring).
 // The audio callback consumes an independent, bounded stereo queue.
-type audioSource struct {
+type AudioSource struct {
 	mu       sync.Mutex
 	samples  []int16
 	head     int
@@ -23,8 +25,8 @@ type audioSource struct {
 	remaining int
 }
 
-func newAudioSource(inRate, outRate int) *audioSource {
-	return &audioSource{
+func NewAudioSource(inRate, outRate int) *AudioSource {
+	return &AudioSource{
 		samples:  make([]int16, 0, inRate/5&^1), // at most 100 ms
 		target:   inRate * 40 / 1000,
 		baseStep: int64(inRate) * 65536 / int64(outRate),
@@ -32,7 +34,7 @@ func newAudioSource(inRate, outRate int) *audioSource {
 	}
 }
 
-func (a *audioSource) SetVolume(percent int, muted bool) {
+func (a *AudioSource) SetVolume(percent int, muted bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.volume = int32(min(100, max(0, percent))) * 256 / 100
@@ -41,8 +43,8 @@ func (a *audioSource) SetVolume(percent int, muted bool) {
 	}
 }
 
-// reset discards samples and interpolation history across jumps in time.
-func (a *audioSource) reset() {
+// Reset discards samples and interpolation history across jumps in time.
+func (a *AudioSource) Reset() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.samples = a.samples[:0]
@@ -51,8 +53,8 @@ func (a *audioSource) reset() {
 	clear(a.partial[:])
 }
 
-// enqueue is called once per emulated frame, outside the device callback.
-func (a *audioSource) enqueue(chip *ym2610.Chip) {
+// Enqueue is called once per emulated frame, outside the device callback.
+func (a *AudioSource) Enqueue(chip *ym2610.Chip) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	n := chip.Available() * 2
@@ -75,7 +77,7 @@ func (a *audioSource) enqueue(chip *ym2610.Chip) {
 
 // Read resamples to little-endian signed 16-bit stereo. Correct drift
 // between 60 Hz presentation and 59.185 Hz hardware by at most 2%.
-func (a *audioSource) Read(buf []byte) (int, error) {
+func (a *AudioSource) Read(buf []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	size := len(buf)
