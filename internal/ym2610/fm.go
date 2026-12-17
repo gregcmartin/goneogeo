@@ -8,9 +8,9 @@ const (
 	egRelease
 )
 
-// egQuiet is the attenuation above which an operator contributes nothing
-// audible, used to skip work.
-const egQuiet = 0x200
+// Above this attenuation even the largest 13-bit power-table entry
+// shifts down to exactly zero (attenuation is in units of 1/64 octave).
+const egQuiet = 13 * 64
 
 // opSlot maps a logical operator (OP1..OP4) to its register slot. The OPN
 // register layout interleaves the operators as OP1, OP3, OP2, OP4.
@@ -254,7 +254,7 @@ func (o *operator) envelopeAttenuation(amOffset uint32) uint32 {
 
 // computeVolume converts a phase into a signed 14-bit sample.
 func (o *operator) computeVolume(phase, amOffset uint32) int32 {
-	if o.envAtten >= egQuiet && !o.amEnabled() && o.totalLevel >= egQuiet {
+	if o.envAtten+o.totalLevel >= egQuiet {
 		return 0
 	}
 	sin := uint32(waveform[phase&0x3ff])

@@ -17,7 +17,7 @@ import (
 // meaning, so old states are refused rather than silently misread.
 const (
 	stateMagic   = "goneoST1"
-	stateVersion = 1
+	stateVersion = 2
 )
 
 // VideoState is the LSPC's live state.
@@ -65,6 +65,12 @@ type State struct {
 	Version int
 	Game    string
 
+	// Added in version 2. Older manual slots have no framebuffer or ROM ID.
+	ROMID                         [32]byte
+	Frame                         []byte
+	P1, P2, StartSel, Status, DIP uint8
+	KOF98Mode                     int
+
 	CPU   m68k.State
 	Z80   z80.State
 	YM    ym2610.State
@@ -101,6 +107,8 @@ type State struct {
 func (s *System) Snapshot(game string) *State {
 	st := &State{
 		Magic: stateMagic, Version: stateVersion, Game: game,
+		ROMID: s.ROMID, Frame: append([]byte(nil), s.Frame()...),
+		P1: s.P1, P2: s.P2, StartSel: s.StartSel, Status: s.Status, DIP: s.DIP,
 		CPU: s.CPU.Snapshot(), Z80: s.Z80.Snapshot(),
 		RAM:    append([]byte(nil), s.RAM[:]...),
 		SRAM:   append([]byte(nil), s.SRAM[:]...),
@@ -116,6 +124,9 @@ func (s *System) Snapshot(game string) *State {
 		IRQ1Pending: s.irq1Pending, IRQ2Pending: s.irq2Pending, IRQ3Pending: s.irq3Pending,
 		IRQ2Ctrl: s.irq2Ctrl, DisplayCounter: s.displayCounter,
 		DisplayTimer: s.displayTimer, VPos: s.vpos, Watchdog: s.watchdog,
+	}
+	if s.kof98 != nil {
+		st.KOF98Mode = s.kof98.Mode
 	}
 	if s.YM != nil {
 		st.YM = s.YM.Snapshot()
@@ -141,19 +152,59 @@ func (s *System) Snapshot(game string) *State {
 	return st
 }
 
-// Restore puts the machine back into a snapshotted state.
-func (s *System) Restore(st *State) error {
-	if st.Magic != stateMagic {
+// CheckState validates before touching the board. This is also used by
+// the slot browser to distinguish old or incompatible saves.
+func (s *System) CheckState(st *State) error {
+	if st == nil || st.Magic != stateMagic {
 		return fmt.Errorf("not a goneo save state")
 	}
-	if st.Version != stateVersion {
-		return fmt.Errorf("save state is version %d, this build writes version %d",
-			st.Version, stateVersion)
+	switch st.Version {
+	case 1:
+		// Original manual states can still be loaded by set name.
+		if len(st.Frame) != 0 {
+			return fmt.Errorf("invalid legacy frame")
+		}
+	case stateVersion:
+		if st.ROMID != s.ROMID {
+			return fmt.Errorf("different cartridge or BIOS")
+		}
+		if len(st.Frame) != len(s.Frame()) {
+			return fmt.Errorf("invalid frame size")
+		}
+	default:
+		return fmt.Errorf("unsupported state version %d", st.Version)
 	}
-	if len(st.RAM) != len(s.RAM) || len(st.SRAM) != len(s.SRAM) {
-		return fmt.Errorf("save state has the wrong memory sizes")
+	if len(st.RAM) != len(s.RAM) || len(st.SRAM) != len(s.SRAM) || len(st.Z80RAM) != len(s.z80RAM) {
+		return fmt.Errorf("invalid memory sizes")
+	}
+	if uint(st.Video.PaletteBank) >= 2 || int(st.Video.VRAMOffset) >= len(s.Video.VRAM) ||
+		uint(st.VPos) >= VTotal || uint(st.KOF98Mode) > 2 {
+		return fmt.Errorf("invalid board registers")
+	}
+	r := &st.RTC
+	if r.TPHalf < 1 || r.TPAccum < 0 || r.TPAccum >= r.TPHalf || r.OutHalf < 1 || r.OutAccum < 0 || r.OutAccum >= r.OutHalf ||
+		r.SecAccum < 0 || r.SecAccum >= CPUClock {
+		return fmt.Errorf("invalid calendar timing")
+	}
+	if s.YM != nil && !s.YM.ValidState(&st.YM) {
+		return fmt.Errorf("invalid audio state")
+	}
+	return nil
+}
+
+// Restore puts the machine back into a snapshotted state.
+func (s *System) Restore(st *State) error {
+	if err := s.CheckState(st); err != nil {
+		return err
 	}
 
+	if st.Version >= 2 {
+		copy(s.Frame(), st.Frame)
+		s.P1, s.P2, s.StartSel, s.Status, s.DIP = st.P1, st.P2, st.StartSel, st.Status, st.DIP
+		if s.kof98 != nil {
+			s.kof98.Mode = st.KOF98Mode
+		}
+	}
 	s.CPU.Restore(st.CPU)
 	s.Z80.Restore(st.Z80)
 	if s.YM != nil {
@@ -182,6 +233,15 @@ func (s *System) Restore(st *State) error {
 	v.autoAnimCounter, v.autoAnimFrameCounter = st.Video.AutoAnimCounter, st.Video.AutoAnimFrameCounter
 	v.FixedLayerSource = st.Video.FixedLayerSource
 	v.rebuildPens()
+	if st.Version == 1 {
+		// Legacy saves omitted the image. Reconstruct a preview for paused
+		// loads without changing latched VRAM or advancing any clocks.
+		for line := VBEnd; line < VBStart; line++ {
+			v.ParseSprites(line)
+			v.DrawLine(line)
+		}
+		v.VRAM = st.Video.VRAM
+	}
 
 	r := s.RTC
 	r.shift, r.cmdReg, r.counter, r.cmd = st.RTC.Shift, st.RTC.CmdReg, st.RTC.Counter, st.RTC.Cmd
@@ -190,9 +250,6 @@ func (s *System) Restore(st *State) error {
 	r.tpAccum, r.tpHalf = st.RTC.TPAccum, st.RTC.TPHalf
 	r.outAccum, r.outHalf = st.RTC.OutAccum, st.RTC.OutHalf
 	r.secAccum, r.holdOutput = st.RTC.SecAccum, st.RTC.Hold
-	if r.tpHalf < 1 {
-		r.tpHalf = 1
-	}
 
 	s.updateInterrupts()
 	return nil
@@ -200,7 +257,10 @@ func (s *System) Restore(st *State) error {
 
 // WriteState serialises a snapshot, gzipped.
 func WriteState(w io.Writer, st *State) error {
-	zw := gzip.NewWriter(w)
+	zw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
 	if err := gob.NewEncoder(zw).Encode(st); err != nil {
 		return err
 	}
@@ -214,9 +274,23 @@ func ReadState(r io.Reader) (*State, error) {
 		return nil, fmt.Errorf("not a goneo save state: %w", err)
 	}
 	defer zr.Close()
-	var st State
-	if err := gob.NewDecoder(zr).Decode(&st); err != nil {
+	// Read through the trailer to verify the gzip length and checksum.
+	// Decoding a single gob directly can succeed on a truncated stream.
+	const limit = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(zr, limit+1))
+	if err != nil {
 		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("state too large")
+	}
+	var st State
+	buf := bytes.NewReader(data)
+	if err := gob.NewDecoder(buf).Decode(&st); err != nil {
+		return nil, err
+	}
+	if buf.Len() != 0 {
+		return nil, fmt.Errorf("trailing state data")
 	}
 	return &st, nil
 }

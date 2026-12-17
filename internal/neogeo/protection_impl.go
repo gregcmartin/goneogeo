@@ -28,7 +28,6 @@ func applyProtection(s *System, set *romset.Set) error {
 	// The decryption may have produced the fix layer and Z80 program, so
 	// re-point the hardware at the current slices.
 	s.Video.FixCart = set.S
-	s.Video.SetSpriteROM(set.C)
 	s.M = set.M
 	if scheme.FixBank != 0 {
 		s.Video.FixBankType = scheme.FixBank
@@ -36,6 +35,7 @@ func applyProtection(s *System, set *romset.Set) error {
 
 	if scheme.Runtime == "kof98" {
 		prot := crypt.NewKOF98Prot(set.P)
+		s.kof98 = prot
 		s.ProtWrite = func(addr uint32, data uint16) bool {
 			if addr&0xfffffe == 0x20aaaa {
 				prot.Write(data)

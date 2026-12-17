@@ -7,3 +7,9 @@
 # ROM zips do not belong in the repository.
 *.zip
 .DS_Store
+# Local play data and profiling output
+/.goneo/
+*.state
+*.nv
+*.pprof
+*.test

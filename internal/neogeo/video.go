@@ -1,5 +1,10 @@
 package neogeo
 
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
 // Video implements the LSPC sprite/fix-layer generator and the colour DAC.
 //
 // The sprite hardware draws 381 vertical strips of up to 32 16x16 tiles each,
@@ -28,7 +33,7 @@ type Video struct {
 	// banking and 2 for the KOF2000 scheme.
 	FixBankType int
 
-	SpriteGfx  []uint8 // C ROMs, padded to a power of two
+	spriteRows []uint64 // one packed 16-pixel row per word
 	spriteMask uint32
 	FixCart    []uint8
 	FixBios    []uint8
@@ -75,6 +80,7 @@ var zoomXTable = [16]uint16{
 func NewVideo() *Video {
 	v := &Video{Frame: make([]uint8, ScreenWidth*ScreenHeight*4)}
 	v.buildColorLookup()
+	v.rebuildPens()
 	return v
 }
 
@@ -116,20 +122,33 @@ func (v *Video) buildColorLookup() {
 	}
 }
 
-// SetSpriteROM installs the C ROM data, padding it to the power of two size
-// the address mask assumes.
-func (v *Video) SetSpriteROM(data []uint8) {
-	size := uint32(1)
-	for size < uint32(len(data)) {
+// SetSpriteROM converts the four bitplanes once at load time. Each row
+// occupies the same eight bytes as in the ROM, low nibble first. The left
+// and right halves of each tile are stored in reverse order in the ROM.
+func (v *Video) SetSpriteROM(data []byte) {
+	size := 256
+	for size < len(data) {
 		size <<= 1
 	}
-	if size < 0x100 {
-		size = 0x100
+	v.spriteRows = make([]uint64, size/8)
+	v.spriteMask = uint32(len(v.spriteRows) - 1)
+
+	var spread [256]uint32
+	for i := range spread {
+		for bit := 0; bit < 8; bit++ {
+			spread[i] |= uint32(i>>bit&1) << (4 * bit)
+		}
 	}
-	padded := make([]uint8, size)
-	copy(padded, data)
-	v.SpriteGfx = padded
-	v.spriteMask = size*2 - 1 // the mask is in pixel units, two pixels per byte
+	for i := 0; i+4 <= len(data); i += 4 {
+		b := data[i : i+4]
+		pixels := spread[b[0]] | spread[b[2]]<<1 | spread[b[1]]<<2 | spread[b[3]]<<3
+		row := (i/128)*16 + i/4%16
+		if i&64 == 0 {
+			v.spriteRows[row] = uint64(pixels) << 32
+		} else {
+			v.spriteRows[row] |= uint64(pixels)
+		}
+	}
 }
 
 // --- palette --------------------------------------------------------------
@@ -151,7 +170,6 @@ func (v *Video) updatePen(bank, idx int) {
 	data := v.Palette[bank][idx]
 	v.pens[0][idx] = v.penColor(data, false)
 	v.pens[1][idx] = v.penColor(data, true)
-	_ = bank
 }
 
 // rebuildPens recomputes the active bank's colours.
@@ -191,6 +209,9 @@ func (v *Video) PaletteWrite(offset uint32, data uint16, mask uint16) {
 	idx := offset & 0xfff
 	cur := v.Palette[v.paletteBank][idx]
 	nv := cur&^mask | data&mask
+	if nv == cur {
+		return
+	}
 	v.Palette[v.paletteBank][idx] = nv
 	v.updatePen(v.paletteBank, int(idx))
 }
@@ -258,7 +279,9 @@ func (v *Video) TickAutoAnimation() {
 // --- rendering ------------------------------------------------------------
 
 func spriteOnScanline(scanline, y, rows int) bool {
-	return rows == 0 || rows >= 0x20 || (scanline-y)&0x1ff < rows*0x10
+	// Nine-bit coordinates wrap at 512. Zero rows hide the strip, and
+	// 32 or more cover every possible relative line.
+	return (scanline-y)&0x1ff < rows*0x10
 }
 
 // ParseSprites latches which sprites appear on a scanline into the hardware's
@@ -268,16 +291,15 @@ func (v *Video) ParseSprites(scanline int) {
 	if scanline&1 != 0 {
 		base = 0x8680
 	}
-	y, rows := 0, 0
+	visible := false
 	active := 0
 
 	for n := 0; n < maxSpritesPerScreen; n++ {
 		yControl := v.VRAM[0x8200|n]
 		if yControl&0x40 == 0 {
-			y = 0x200 - int(yControl>>7)
-			rows = int(yControl & 0x3f)
+			visible = spriteOnScanline(scanline, 0x200-int(yControl>>7), int(yControl&0x3f))
 		}
-		if rows == 0 || !spriteOnScanline(scanline, y, rows) {
+		if !visible {
 			continue
 		}
 		v.VRAM[base+active] = uint16(n)
@@ -286,17 +308,7 @@ func (v *Video) ParseSprites(scanline int) {
 			break
 		}
 	}
-	for i := active; i <= maxSpritesPerLine && base+i < len(v.VRAM); i++ {
-		v.VRAM[base+i] = 0
-	}
-}
-
-// spritePixel decodes one 4bpp pixel straight out of the interleaved C ROMs.
-func (v *Video) spritePixel(romaddr uint32) uint8 {
-	a := (romaddr&^0xff)>>1 | ((romaddr&0x8)^0x8)<<3 | (romaddr&0xf0)>>2
-	x := romaddr & 7
-	s := v.SpriteGfx[a : a+4 : a+4]
-	return (s[3]>>x&1)<<3 | (s[1]>>x&1)<<2 | (s[2]>>x&1)<<1 | (s[0] >> x & 1)
+	clear(v.VRAM[base+active : base+maxSpritesPerLine+1])
 }
 
 // DrawLine renders one raster line into the frame buffer.
@@ -311,25 +323,14 @@ func (v *Video) DrawLine(scanline int) {
 
 	// Backdrop first: the last pen of the bank.
 	bg := pens[0xfff]
-	for x := 0; x < ScreenWidth; x++ {
-		line[x*4] = uint8(bg >> 24)
-		line[x*4+1] = uint8(bg >> 16)
-		line[x*4+2] = uint8(bg >> 8)
-		line[x*4+3] = 0xff
+	for i := 0; i < len(line); i += 4 {
+		binary.BigEndian.PutUint32(line[i:], bg)
 	}
 
-	v.drawSprites(line, pens, scanline)
+	if len(v.spriteRows) != 0 {
+		v.drawSprites(line, pens, scanline)
+	}
 	v.drawFixed(line, pens, scanline)
-}
-
-func (v *Video) putPixel(line []uint8, x int, c uint32) {
-	if x < 0 || x >= ScreenWidth {
-		return
-	}
-	line[x*4] = uint8(c >> 24)
-	line[x*4+1] = uint8(c >> 16)
-	line[x*4+2] = uint8(c >> 8)
-	line[x*4+3] = 0xff
 }
 
 func (v *Video) drawSprites(line []uint8, pens *[0x1000]uint32, scanline int) {
@@ -414,49 +415,42 @@ func (v *Video) drawSprites(line []uint8, pens *[0x1000]uint32, scanline int) {
 			spriteY ^= 0x0f
 		}
 
-		gfx := (code<<8 | uint32(spriteY)<<4) & v.spriteMask
+		pixels := v.spriteRows[(code<<4|uint32(spriteY))&v.spriteMask]
+		if pixels == 0 {
+			continue
+		}
+		if attr&1 != 0 {
+			// A horizontal flip reverses bytes and swaps their nibbles.
+			pixels = bits.ReverseBytes64(pixels)
+			const low = 0x0f0f0f0f0f0f0f0f
+			pixels = (pixels&low)<<4 | (pixels>>4)&low
+		}
 		palBase := int(attr>>8) << 4
-		table := zoomXTable[zoomX]
-
-		xInc := uint32(1)
-		if attr&0x0001 != 0 { // horizontal flip
-			gfx += 0x0f
-			xInc = ^uint32(0) // -1
+		palette := (*[16]uint32)(pens[palBase:])
+		if zoomX == 15 && x <= ScreenWidth-16 {
+			// Unclipped, full-width rows need no shrink test or wrapping.
+			dst := line[x*4 : x*4+64]
+			for i := 0; i < 64; i += 4 {
+				if p := pixels & 15; p != 0 {
+					binary.BigEndian.PutUint32(dst[i:], palette[p])
+				}
+				pixels >>= 4
+			}
+			continue
 		}
 
-		if x <= 0x01f0 {
-			px := x
-			for k := 0; k < 0x10; k++ {
-				if table&0x8000 != 0 {
-					if p := v.spritePixel(gfx); p != 0 {
-						v.putPixel(line, px, pens[palBase|int(p)])
-					}
-					px++
+		px := x
+		if px > 0x1f0 {
+			px -= 0x200
+		}
+		for mask := zoomXTable[zoomX]; mask != 0; mask <<= 1 {
+			if mask&0x8000 != 0 {
+				if p := pixels & 15; p != 0 && uint(px) < ScreenWidth {
+					binary.BigEndian.PutUint32(line[px*4:], palette[p])
 				}
-				table <<= 1
-				if table == 0 {
-					break
-				}
-				gfx = (gfx + xInc) & v.spriteMask
+				px++
 			}
-		} else {
-			// Wraps around the right edge of the 0x200 wide sprite space.
-			cx := x
-			for k := 0; k < 0x10; k++ {
-				if table&0x8000 != 0 {
-					if cx >= 0x200 {
-						if p := v.spritePixel(gfx); p != 0 {
-							v.putPixel(line, cx-0x200, pens[palBase|int(p)])
-						}
-					}
-					cx++
-				}
-				table <<= 1
-				if table == 0 {
-					break
-				}
-				gfx = (gfx + xInc) & v.spriteMask
-			}
+			pixels >>= 4
 		}
 	}
 }
@@ -515,11 +509,11 @@ func (v *Video) drawFixed(line []uint8, pens *[0x1000]uint32, scanline int) {
 		for i := 0; i < 4; i++ {
 			b := gfx[(off+pixOffsets[i])&mask]
 			if b&0x0f != 0 {
-				v.putPixel(line, px, pens[palBase|int(b&0x0f)])
+				binary.BigEndian.PutUint32(line[px*4:], pens[palBase|int(b&0x0f)])
 			}
 			px++
 			if b&0xf0 != 0 {
-				v.putPixel(line, px, pens[palBase|int(b>>4)])
+				binary.BigEndian.PutUint32(line[px*4:], pens[palBase|int(b>>4)])
 			}
 			px++
 		}

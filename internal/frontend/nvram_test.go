@@ -18,6 +18,7 @@ var (
 // TestNVRAMRoundTrip runs a cartridge until it writes backup RAM, saves it,
 // then checks a freshly built machine comes back with the same contents.
 func TestNVRAMRoundTrip(t *testing.T) {
+	isolateData(t)
 	if *cartFlag == "" {
 		t.Skip("no -cart given")
 	}
@@ -86,6 +87,7 @@ func TestNVRAMRoundTrip(t *testing.T) {
 // TestNVRAMBlankIsNotWritten checks a cartridge that never touches SRAM
 // leaves no file behind.
 func TestNVRAMBlankIsNotWritten(t *testing.T) {
+	isolateData(t)
 	const game = "goneo-blank-test"
 	path, err := appdata.NVRAMPath(game)
 	if err != nil {
@@ -104,6 +106,7 @@ func TestNVRAMBlankIsNotWritten(t *testing.T) {
 
 // TestNVRAMMissingFileIsFine checks a first run is not an error.
 func TestNVRAMMissingFileIsFine(t *testing.T) {
+	isolateData(t)
 	sys := neogeo.New()
 	if err := LoadNVRAM(sys, "goneo-definitely-not-present"); err != nil {
 		t.Errorf("a missing nvram file should not be an error: %v", err)

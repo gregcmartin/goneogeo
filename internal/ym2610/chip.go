@@ -317,12 +317,12 @@ func (c *Chip) Available() int {
 // ReadSamples copies up to len(dst)/2 stereo frames out of the ring and
 // returns the number of int16 values written.
 func (c *Chip) ReadSamples(dst []int16) int {
-	n := 0
-	for n+1 < len(dst) && c.bufHead != c.bufTail {
-		dst[n] = c.buf[c.bufHead]
-		dst[n+1] = c.buf[c.bufHead+1]
-		c.bufHead = (c.bufHead + 2) % len(c.buf)
-		n += 2
-	}
+	n := min(len(dst)&^1, c.Available()*2)
+	first := copy(dst[:n], c.buf[c.bufHead:])
+	copy(dst[first:n], c.buf)
+	c.bufHead = (c.bufHead + n) % len(c.buf)
 	return n
 }
+
+// DiscardSamples drops host audio without altering synthesis or timing.
+func (c *Chip) DiscardSamples() { c.bufHead = c.bufTail }

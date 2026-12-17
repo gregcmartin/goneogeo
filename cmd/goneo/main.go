@@ -27,6 +27,8 @@ func main() {
 		biosPath   = flag.String("bios", cfg.BIOSPath, "path to a BIOS zip (default: neogeo.zip beside the game, then the game zip itself, then the built-in BIOS)")
 		region     = flag.String("region", cfg.Region, "BIOS region tag, e.g. us, japan, euro, asia-mv1c (default: whichever is present)")
 		scale      = flag.Int("scale", cfg.Scale, "initial window scale")
+		upscale    = flag.Int("upscale", cfg.Upscale, "pixel art upscaling: 1 (native), 2 or 4")
+		resume     = flag.Bool("resume", cfg.Resume, "restore and automatically save progress (-resume=false for a clean session)")
 		fullscreen = flag.Bool("fullscreen", cfg.Fullscreen, "start full screen")
 		volume     = flag.Int("volume", cfg.Volume, "audio volume, 0 to 100")
 		list       = flag.Bool("list", false, "list every supported cartridge and exit")
@@ -43,6 +45,12 @@ func main() {
 	}
 	cfg.Scale, cfg.Fullscreen, cfg.Volume = *scale, *fullscreen, *volume
 	cfg.Region, cfg.BIOSPath = *region, *biosPath
+	if !appdata.ValidUpscale(*upscale) {
+		fmt.Fprintln(os.Stderr, "goneo: -upscale must be 1, 2 or 4")
+		os.Exit(2)
+	}
+	cfg.Upscale, cfg.Resume = *upscale, *resume
+	cfg.Volume = min(100, max(0, cfg.Volume))
 
 	if *showVer {
 		fmt.Printf("goneo %s\n", version)
@@ -88,8 +96,8 @@ func usage() {
 
 usage: goneo [options] <game.zip>
 
-With no arguments it runs the first cartridge it finds in the current
-directory. ROM sets are MAME format; files are matched by CRC so renamed
+With no arguments it selects a single cartridge in the current directory.
+ROM sets are MAME format; files are matched by CRC so renamed
 sets still work.
 
 Controls
@@ -99,6 +107,8 @@ Controls
   5 / 6              insert coin    F2     service switch
 
   F5 / F8            save / load state    [ ]  change slot
+  F6                 cycle native/2x/4x   F7   advance one frame
+  F9                 undo last load       F10  state browser
   F3                 reset                F12  screenshot
   - / = / M          volume down / up / mute
   P                  pause                Tab  fast forward
@@ -146,19 +156,22 @@ func findCartridge() string {
 	if err != nil {
 		return ""
 	}
-	var candidates []string
+	var candidates, known []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".zip") {
 			continue
 		}
 		name := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-		if name == "neogeo" {
+		if strings.EqualFold(name, "neogeo") {
 			continue // that is the BIOS set, not a game
 		}
 		if romset.Lookup(name) != nil {
-			return e.Name()
+			known = append(known, e.Name())
 		}
 		candidates = append(candidates, e.Name())
+	}
+	if len(known) == 1 {
+		return known[0]
 	}
 	if len(candidates) == 1 {
 		return candidates[0]

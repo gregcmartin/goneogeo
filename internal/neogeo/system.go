@@ -1,6 +1,7 @@
 package neogeo
 
 import (
+	"github.com/gregcmartin/goneogeo/internal/crypt"
 	"github.com/gregcmartin/goneogeo/internal/m68k"
 	"github.com/gregcmartin/goneogeo/internal/ym2610"
 	"github.com/gregcmartin/goneogeo/internal/z80"
@@ -58,10 +59,11 @@ type System struct {
 	Sound SoundChip
 	YM    *ym2610.Chip
 
-	ROM  []byte // cartridge program, big-endian
-	BIOS []byte // system BIOS, big-endian
-	RAM  [0x10000]byte
-	SRAM [0x10000]byte
+	ROMID [32]byte // fingerprint for compatible states
+	ROM   []byte   // cartridge program, big-endian
+	BIOS  []byte   // system BIOS, big-endian
+	RAM   [0x10000]byte
+	SRAM  [0x10000]byte
 
 	bankBase        uint32
 	useCartVectors  bool
@@ -75,6 +77,7 @@ type System struct {
 	ProtRead func(addr uint32) (uint16, bool)
 	// ProtWrite handles cartridge-specific writes anywhere in ROM space.
 	ProtWrite func(addr uint32, data uint16) bool
+	kof98     *crypt.KOF98Prot
 
 	// --- audio subsystem ---
 	M            []byte // cartridge Z80 program
@@ -580,20 +583,26 @@ func (s *System) updateSoundNMI() {
 const cyclesPerLine = HTotal * 2
 
 // RunFrame advances the whole board by one video frame.
-func (s *System) RunFrame() {
+func (s *System) RunFrame() { s.runFrame(true) }
+
+// SkipFrame runs the same board cycles and sprite latches without painting
+// an intermediate frame that fast-forward will never display.
+func (s *System) SkipFrame() { s.runFrame(false) }
+
+func (s *System) runFrame(render bool) {
 	s.FrameDone = false
 	for line := 0; line < VTotal; line++ {
-		s.runScanline(line)
+		s.runScanline(line, render)
 	}
 	s.FrameDone = true
 }
 
-func (s *System) runScanline(line int) {
+func (s *System) runScanline(line int, render bool) {
 	s.vpos = line
 
 	// The line drawn is the previous one; sprites for this line are latched
 	// now, matching the hardware's one-line pipeline.
-	if line > 0 {
+	if render && line > 0 {
 		s.Video.DrawLine(line - 1)
 	}
 	s.Video.ParseSprites(line)
@@ -608,7 +617,12 @@ func (s *System) runScanline(line int) {
 		s.tickWatchdog()
 	}
 
-	// Walk the line in pixel clocks so a raster interrupt lands mid-line.
+	// Use cumulative targets within the line. An instruction can run
+	// past a slice boundary and three 68000 clocks make one Z80 clock.
+	// Rounding each slice independently would lose audio ticks or execute
+	// too many instructions for short repeating raster timers.
+	mainStart, audioStart := s.CPU.Cycles, s.Z80.Cycles
+	var elapsed int64
 	remaining := int64(HTotal)
 	for remaining > 0 {
 		step := remaining
@@ -618,9 +632,19 @@ func (s *System) runScanline(line int) {
 				step = 1
 			}
 		}
-		s.CPU.Run(step * 2)
+		prev := elapsed
+		elapsed += step * 2
+		if budget := mainStart + elapsed - s.CPU.Cycles; budget > 0 {
+			s.CPU.Run(budget)
+		}
 		s.RTC.Run(step * 2)
-		s.runAudio(step)
+		if s.Sound != nil {
+			s.Sound.Run(elapsed/3 - prev/3)
+			s.Z80.SetIRQ(s.Sound.IRQ())
+		}
+		if budget := audioStart + elapsed/3 - s.Z80.Cycles; budget > 0 {
+			s.Z80.Run(budget)
+		}
 
 		if s.displayTimer >= 0 {
 			s.displayTimer -= step
@@ -637,24 +661,6 @@ func (s *System) runScanline(line int) {
 		}
 		remaining -= step
 	}
-
-	if line == VTotal-1 {
-		s.Video.DrawLine(VTotal - 1)
-	}
-}
-
-// runAudio advances the Z80 and sound chip alongside the main CPU. The Z80
-// runs at two thirds of the pixel clock.
-func (s *System) runAudio(pixels int64) {
-	cycles := pixels * 2 / 3
-	if cycles <= 0 {
-		return
-	}
-	if s.Sound != nil {
-		s.Sound.Run(cycles)
-		s.Z80.SetIRQ(s.Sound.IRQ())
-	}
-	s.Z80.Run(cycles)
 }
 
 // tickWatchdog resets the board if the game stops kicking it.

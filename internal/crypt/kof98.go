@@ -44,7 +44,7 @@ func KOF98Decrypt(rom []uint8) {
 
 // KOF98Prot is the tiny challenge-response the cartridge implements.
 type KOF98Prot struct {
-	state      int
+	Mode       int // live challenge state, saved with the machine
 	defaultROM [2]uint16
 }
 
@@ -62,15 +62,15 @@ func NewKOF98Prot(rom []uint8) *KOF98Prot {
 func (p *KOF98Prot) Write(data uint16) {
 	switch data {
 	case 0x0090:
-		p.state = 1
+		p.Mode = 1
 	case 0x00f0:
-		p.state = 2
+		p.Mode = 2
 	}
 }
 
 // Read answers a read of $000100 or $000102.
 func (p *KOF98Prot) Read(word int) uint16 {
-	switch p.state {
+	switch p.Mode {
 	case 1:
 		if word == 0 {
 			return 0x00c2

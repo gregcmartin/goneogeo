@@ -128,10 +128,29 @@ func (c *Chip) Snapshot() State {
 	s.TimerACount, s.TimerBCount = c.timerACount, c.timerBCount
 	s.IRQ, s.CycleAccum = c.irq, c.cycleAccum
 
+	s.Pending = make([]int16, 0, c.Available()*2)
 	for h := c.bufHead; h != c.bufTail; h = (h + 2) % len(c.buf) {
 		s.Pending = append(s.Pending, c.buf[h], c.buf[h+1])
 	}
 	return s
+}
+
+// ValidState checks counters and table indices used during synthesis.
+func (c *Chip) ValidState(s *State) bool {
+	if len(s.Pending)%2 != 0 || len(s.Pending) >= len(c.buf) || s.CycleAccum < 0 || s.CycleAccum >= int64(c.z80Clock) {
+		return false
+	}
+	for i := range s.Channels {
+		for _, op := range s.Channels[i].Ops {
+			if op.EnvState < egAttack || op.EnvState > egRelease {
+				return false
+			}
+		}
+		if uint(s.ADPCMA[i].StepIndex) >= uint(len(adpcmASteps)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Restore puts the chip back into a snapshotted state and rebuilds every
@@ -180,11 +199,6 @@ func (c *Chip) Restore(s State) {
 
 	// Requeue the samples that were outstanding, then rebuild every value
 	// derived from the registers.
-	c.bufHead, c.bufTail = 0, 0
-	for i := 0; i+1 < len(s.Pending); i += 2 {
-		c.buf[c.bufTail] = s.Pending[i]
-		c.buf[c.bufTail+1] = s.Pending[i+1]
-		c.bufTail = (c.bufTail + 2) % len(c.buf)
-	}
+	c.bufHead, c.bufTail = 0, copy(c.buf, s.Pending)
 	c.fm.recache()
 }

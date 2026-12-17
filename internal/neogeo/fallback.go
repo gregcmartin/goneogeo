@@ -161,3 +161,11 @@ func GenerateFixFont() []uint8 {
 	}
 	return rom
 }
+
+// FontGlyph returns an 8x8 bitmap from the built-in BIOS font for the UI.
+func FontGlyph(r rune) [8]byte {
+	if r < ' ' || r > '~' {
+		r = '?'
+	}
+	return font8x8[r-' ']
+}

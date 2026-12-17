@@ -1,168 +1,118 @@
 package frontend
 
 import (
-	"io"
+	"encoding/binary"
 	"sync"
 
 	"github.com/gregcmartin/goneogeo/internal/ym2610"
 )
 
-// audioSource resamples the chip's native 55.5kHz stereo output to the
-// playback rate and hands it to the audio device as little-endian 16-bit
-// stereo frames.
+// Only the emulation thread touches the chip (including its sample ring).
+// The audio callback consumes an independent, bounded stereo queue.
 type audioSource struct {
-	mu   sync.Mutex
-	chip *ym2610.Chip
-
-	outRate int
-	inRate  int
-
-	// Linear interpolation state.
-	pos       int64 // 16.16 fixed point position between prev and next
-	step      int64
-	prevL     int32
-	prevR     int32
-	nextL     int32
-	nextR     int32
-	haveFirst bool
-
-	// staging holds chip samples pulled under the lock.
-	staging []int16
-	sHead   int
-	sLen    int
-
-	// leftover carries a partial output frame between Read calls.
-	leftover []byte
-
-	// volume is a 0-256 linear scale applied on the way out.
-	volume int32
-
-	// baseStep is the nominal resample ratio. The emulator runs at the
-	// display's 60Hz while the hardware ran at 59.185Hz, so the chip
-	// produces samples slightly faster than they are consumed. Nudging the
-	// step by a fraction of a percent based on how full the queue is
-	// absorbs that without dropouts; the pitch shift is far below audible.
+	mu       sync.Mutex
+	samples  []int16
+	head     int
+	target   int
 	baseStep int64
+	pos      int64 // 16.16 position within the first pair of stereo frames
+	volume   int32 // linear gain in units of 1/256
+
+	// Device reads need not end on a stereo frame boundary.
+	partial   [4]byte
+	remaining int
 }
 
-func newAudioSource(chip *ym2610.Chip, outRate int) *audioSource {
-	a := &audioSource{
-		chip:    chip,
-		outRate: outRate,
-		inRate:  chip.SampleRate(),
-		staging: make([]int16, 16384),
+func newAudioSource(inRate, outRate int) *audioSource {
+	return &audioSource{
+		samples:  make([]int16, 0, inRate/5&^1), // at most 100 ms
+		target:   inRate * 40 / 1000,
+		baseStep: int64(inRate) * 65536 / int64(outRate),
+		volume:   256,
 	}
-	a.step = int64(a.inRate) * 65536 / int64(outRate)
-	a.baseStep = a.step
-	a.volume = 256
-	return a
 }
 
-// SetVolume sets playback level as a percentage, or silences output.
 func (a *audioSource) SetVolume(percent int, muted bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if muted || percent <= 0 {
+	a.volume = int32(min(100, max(0, percent))) * 256 / 100
+	if muted {
 		a.volume = 0
+	}
+}
+
+// reset discards samples and interpolation history across jumps in time.
+func (a *audioSource) reset() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.samples = a.samples[:0]
+	a.head, a.pos = 0, 0
+	// Finish any outstanding partial stereo frame with silence.
+	clear(a.partial[:])
+}
+
+// enqueue is called once per emulated frame, outside the device callback.
+func (a *audioSource) enqueue(chip *ym2610.Chip) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := chip.Available() * 2
+	if n > cap(a.samples) {
+		chip.DiscardSamples()
+		a.samples = a.samples[:0]
+		a.head, a.pos = 0, 0
 		return
 	}
-	if percent > 100 {
-		percent = 100
+	if len(a.samples)+n > cap(a.samples) {
+		// Compact on wrap. If playback stalled, drop the oldest frames.
+		a.head = max(a.head, len(a.samples)+n-cap(a.samples))
+		a.samples = a.samples[:copy(a.samples, a.samples[a.head:])]
+		a.head = 0
 	}
-	a.volume = int32(percent) * 256 / 100
+	end := len(a.samples)
+	a.samples = a.samples[:end+n]
+	chip.ReadSamples(a.samples[end:])
 }
 
-// retune adjusts the resample ratio towards keeping the queue near its
-// target depth. Called once per Read, so it reacts over tens of
-// milliseconds rather than per sample.
-func (a *audioSource) retune() {
-	// Aim to keep about 40ms of chip audio queued.
-	target := a.inRate * 40 / 1000
-	have := a.chip.Available() + (a.sLen-a.sHead)/2
-	drift := float64(have-target) / float64(target)
-	if drift > 1 {
-		drift = 1
-	}
-	if drift < -1 {
-		drift = -1
-	}
-	// At most a 2% correction either way.
-	a.step = a.baseStep + int64(float64(a.baseStep)*0.02*drift)
-}
-
-// pull refills the staging buffer from the chip. Called with the lock held.
-func (a *audioSource) pull() bool {
-	if a.sHead < a.sLen {
-		return true
-	}
-	n := a.chip.ReadSamples(a.staging)
-	a.sHead, a.sLen = 0, n
-	return n > 0
-}
-
-// nextSample advances the interpolation source by one chip frame.
-func (a *audioSource) nextSample() bool {
-	if !a.pull() {
-		return false
-	}
-	a.prevL, a.prevR = a.nextL, a.nextR
-	a.nextL = int32(a.staging[a.sHead])
-	a.nextR = int32(a.staging[a.sHead+1])
-	a.sHead += 2
-	return true
-}
-
-// Read implements io.Reader for the audio device. It never blocks: if the
-// emulator has not produced enough audio yet, it pads with the last sample
-// so playback stays smooth rather than crackling.
+// Read resamples to little-endian signed 16-bit stereo. Correct drift
+// between 60 Hz presentation and 59.185 Hz hardware by at most 2%.
 func (a *audioSource) Read(buf []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	a.retune()
-
-	n := 0
-	if len(a.leftover) > 0 {
-		n = copy(buf, a.leftover)
-		a.leftover = a.leftover[n:]
+	size := len(buf)
+	if a.remaining > 0 {
+		n := copy(buf, a.partial[4-a.remaining:])
+		a.remaining -= n
+		buf = buf[n:]
 	}
-
-	for n+4 <= len(buf) {
-		if !a.haveFirst {
-			if !a.nextSample() {
-				break
-			}
-			a.haveFirst = true
+	have := (len(a.samples) - a.head) / 2
+	drift := min(a.target, max(-a.target, have-a.target))
+	step := a.baseStep + a.baseStep*int64(drift)/(50*int64(a.target))
+	for len(buf) > 0 {
+		if a.head+4 > len(a.samples) {
+			// Never repeat the last waveform during pause or starvation.
+			clear(buf)
+			a.remaining = (-len(buf)) & 3
+			clear(a.partial[:])
+			break
 		}
-		for a.pos >= 65536 {
-			a.pos -= 65536
-			if !a.nextSample() {
-				// Starved: hold the current sample rather than clicking.
-				a.pos = 0
-				break
-			}
+		s := a.samples[a.head : a.head+4]
+		dst := buf
+		if len(dst) < 4 {
+			dst = a.partial[:]
 		}
-		frac := a.pos
-		l := a.prevL + (a.nextL-a.prevL)*int32(frac)/65536
-		r := a.prevR + (a.nextR-a.prevR)*int32(frac)/65536
-		a.pos += a.step
-
-		l = l * a.volume >> 8
-		r = r * a.volume >> 8
-
-		buf[n] = byte(l)
-		buf[n+1] = byte(l >> 8)
-		buf[n+2] = byte(r)
-		buf[n+3] = byte(r >> 8)
-		n += 4
+		for i := 0; i < 2; i++ {
+			// The difference between two int16 samples may need 17 bits.
+			v := int64(s[i]) + (int64(s[i+2])-int64(s[i]))*a.pos/65536
+			binary.LittleEndian.PutUint16(dst[2*i:], uint16(v*int64(a.volume)>>8))
+		}
+		a.pos += step
+		a.head += int(a.pos>>16) * 2
+		a.pos &= 65535
+		if len(buf) < 4 {
+			a.remaining = 4 - copy(buf, dst)
+			break
+		}
+		buf = buf[4:]
 	}
-
-	// Pad any remainder with silence so the device always gets a full buffer.
-	for n < len(buf) {
-		buf[n] = 0
-		n++
-	}
-	return n, nil
+	return size, nil
 }
-
-var _ io.Reader = (*audioSource)(nil)

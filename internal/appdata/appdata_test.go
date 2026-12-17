@@ -1,64 +1,93 @@
 package appdata
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
+func isolateConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(key, dir)
+	}
+	if rel, err := filepath.Rel(dir, Dir()); err != nil || !filepath.IsLocal(rel) {
+		t.Fatal("expected an isolated config directory")
+	}
+}
+
 func TestConfigRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	if _, err := os.UserConfigDir(); err != nil {
-		t.Skip("no config dir on this platform")
-	}
-	// On macOS UserConfigDir ignores XDG, so verify against whatever Dir says.
-	if !filepath.IsAbs(Dir()) {
-		t.Fatalf("Dir() is not absolute: %s", Dir())
-	}
-}
-
-func TestDefaults(t *testing.T) {
+	isolateConfig(t)
 	c := Default()
-	if c.Scale != 3 || c.Volume != 90 {
-		t.Errorf("unexpected defaults: %+v", c)
-	}
-	if c.Keys == nil {
-		t.Error("Keys map should be allocated")
-	}
-}
-
-func TestLoadClampsOutOfRange(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(p, []byte(`{"scale":-4,"volume":900}`), 0o644); err != nil {
+	c.Resume, c.Upscale = false, 4
+	c.Keys["p1.a"] = []string{"Space"}
+	if err := c.Save(); err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the clamping logic directly, since Load reads a fixed path.
+	if got, err := Load(); err != nil || !reflect.DeepEqual(c, got) {
+		t.Fatal(got, err)
+	}
+}
+
+func TestLegacyConfigAndClamping(t *testing.T) {
+	isolateConfig(t)
 	c := Default()
-	c.Scale, c.Volume = -4, 900
-	if c.Scale < 1 {
-		c.Scale = 3
+	if c.Scale != 3 || c.Volume != 90 || c.Upscale != 2 || !c.Resume || c.Keys == nil {
+		t.Fatal(c)
 	}
-	if c.Volume > 100 {
-		c.Volume = 100
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
 	}
-	if c.Scale != 3 || c.Volume != 100 {
-		t.Errorf("clamping failed: %+v", c)
+	for _, data := range []string{`{"scale":-4,"volume":900}`, `{"upscale":3,"volume":120,"keys":null}`} {
+		if err := os.WriteFile(configPath(), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load()
+		if err != nil || got.Volume != 100 || got.Scale != 3 || got.Upscale != 2 || !got.Resume || got.Keys == nil {
+			t.Fatal(got, err)
+		}
 	}
 }
 
 func TestPathsAreDistinctPerSlot(t *testing.T) {
-	a, err := StatePath("mslug", 1)
-	if err != nil {
-		t.Skip("cannot create state dir here")
+	isolateConfig(t)
+	seen := map[string]bool{}
+	check := func(p string, err error) {
+		t.Helper()
+		if err != nil || filepath.Ext(p) != ".state" || seen[p] {
+			t.Fatal(p, err)
+		}
+		seen[p] = true
 	}
-	b, _ := StatePath("mslug", 2)
-	c, _ := StatePath("kof98", 1)
-	if a == b || a == c {
-		t.Errorf("paths collide: %s %s %s", a, b, c)
+	for i := 1; i <= 9; i++ {
+		check(StatePath("mslug", i))
 	}
-	if filepath.Ext(a) != ".state" {
-		t.Errorf("unexpected extension on %s", a)
+	check(StatePath("kof98", 1))
+	check(ResumePath("mslug", [32]byte{}))
+	check(ResumePath("mslug", [32]byte{1}))
+}
+
+func TestFailedWritePreservesOldFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.state")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("write interrupted")
+	if err := AtomicWrite(path, func(w io.Writer) error {
+		w.Write([]byte("partial"))
+		return failure
+	}); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "original" {
+		t.Fatal("old file lost", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+		t.Fatal("orphan temp file", files, err)
 	}
 }

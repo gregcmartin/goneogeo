@@ -18,9 +18,6 @@ type ssgEngine struct {
 	envAlt   bool
 	envAtt   bool
 	envHolt  bool
-
-	// Fractional accumulator so the SSG can be clocked from the FM rate.
-	accum uint32
 }
 
 // ssgVolume maps a 4-bit level to a linear amplitude, 3dB per step.
@@ -85,51 +82,44 @@ func (s *ssgEngine) envLevel() uint32 {
 	return 15 - step
 }
 
-// clockInternal advances the generators by one SSG tick.
-func (s *ssgEngine) clockInternal() {
-	for ch := 0; ch < 3; ch++ {
-		s.toneCount[ch]++
-		if s.toneCount[ch] >= s.tonePeriod(ch) {
-			s.toneCount[ch] = 0
-			s.toneState[ch] ^= 1
-		}
-	}
+// advanceSSG counts transitions in one FM sample (18 SSG ticks). A
+// register write can shorten the period below the current counter. In
+// that case the first tick resets it, just as on a single-tick clock.
+func advanceSSG(count *uint32, period uint32) uint32 {
+	total := min(*count, period-1) + 18
+	*count = total % period
+	return total / period
+}
 
-	s.noiseCount++
-	if s.noiseCount >= s.noisePeriod() {
-		s.noiseCount = 0
+func (s *ssgEngine) run() {
+	for ch := range s.toneCount {
+		s.toneState[ch] ^= advanceSSG(&s.toneCount[ch], s.tonePeriod(ch)) & 1
+	}
+	for n := advanceSSG(&s.noiseCount, s.noisePeriod()); n > 0; n-- {
 		// 17-bit LFSR with taps at bits 0 and 3.
 		bit := (s.noiseShift ^ (s.noiseShift >> 3)) & 1
 		s.noiseShift = s.noiseShift>>1 | bit<<16
 		s.noiseState = s.noiseShift & 1
 	}
 
-	if !s.envHold {
-		s.envCount++
-		if s.envCount >= s.envPeriod() {
-			s.envCount = 0
-			s.envStep++
-			if s.envStep > 15 {
-				if s.envHolt {
-					s.envStep = 15
-					if s.envAlt {
-						s.envAtt = !s.envAtt
-					}
-					s.envHold = true
-					// Hold at the final level.
-					if !s.envAtt {
-						s.envStep = 15
-					} else {
-						s.envStep = 15
-					}
-				} else {
-					s.envStep = 0
-					if s.envAlt {
-						s.envAtt = !s.envAtt
-					}
-				}
-			}
+	if s.envHold {
+		return
+	}
+	for n := advanceSSG(&s.envCount, s.envPeriod()); n > 0; n-- {
+		s.envStep++
+		if s.envStep <= 15 {
+			continue
 		}
+		if s.envAlt {
+			s.envAtt = !s.envAtt
+		}
+		if s.envHolt {
+			s.envStep = 15
+			s.envHold = true
+			s.envCount = 0
+			break
+		}
+		s.envStep = 0
 	}
 }
 
@@ -159,13 +149,4 @@ func (s *ssgEngine) output() int32 {
 		sum += ssgVolume[vol&0x0f]
 	}
 	return sum
-}
-
-// run advances the SSG by the number of internal ticks that elapse in one FM
-// sample. The SSG divider is clock/8 against the FM's clock/144, giving 18
-// ticks per sample.
-func (s *ssgEngine) run() {
-	for i := 0; i < 18; i++ {
-		s.clockInternal()
-	}
 }
